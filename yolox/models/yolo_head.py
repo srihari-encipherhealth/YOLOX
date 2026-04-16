@@ -15,13 +15,30 @@ from .losses import IOUloss
 from .network_blocks import BaseConv, DWConv
 
 
+def sigmoid_focal_loss(inputs, targets, gamma=2.0, alpha=0.25, reduction="none"):
+    """
+    Focal loss for dense detection (Lin et al., 2017).
+    FL(p_t) = -alpha_t * (1 - p_t)^gamma * log(p_t)
+    """
+    p = torch.sigmoid(inputs)
+    ce_loss = F.binary_cross_entropy_with_logits(inputs, targets, reduction="none")
+    p_t = p * targets + (1 - p) * (1 - targets)
+    alpha_t = alpha * targets + (1 - alpha) * (1 - targets)
+    focal_loss = alpha_t * (1 - p_t) ** gamma * ce_loss
+    if reduction == "sum":
+        return focal_loss.sum()
+    elif reduction == "mean":
+        return focal_loss.mean()
+    return focal_loss
+
+
 class YOLOXHead(nn.Module):
     def __init__(
         self,
         num_classes,
         width=1.0,
-        strides=[8, 16, 32],
-        in_channels=[256, 512, 1024],
+        strides=[4, 8, 16, 32],
+        in_channels=[128, 256, 512, 1024],
         act="silu",
         depthwise=False,
     ):
@@ -391,6 +408,10 @@ class YOLOXHead(nn.Module):
         loss_cls = (
             self.bcewithlog_loss(
                 cls_preds.view(-1, self.num_classes)[fg_masks], cls_targets
+            )
+            + sigmoid_focal_loss(
+                cls_preds.view(-1, self.num_classes)[fg_masks], cls_targets,
+                gamma=2.0, alpha=0.25,
             )
         ).sum() / num_fg
         if self.use_l1:
