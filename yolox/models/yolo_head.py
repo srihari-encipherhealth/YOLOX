@@ -41,6 +41,7 @@ class YOLOXHead(nn.Module):
         in_channels=[128, 256, 512, 1024],
         act="silu",
         depthwise=False,
+        class_weights=None,
     ):
         """
         Args:
@@ -144,6 +145,14 @@ class YOLOXHead(nn.Module):
         self.iou_loss = IOUloss(reduction="none")
         self.strides = strides
         self.grids = [torch.zeros(1)] * len(in_channels)
+        # class_weights: 1-D tensor of shape [num_classes], one weight per class
+        if class_weights is not None:
+            self.register_buffer(
+                "class_weights",
+                torch.tensor(class_weights, dtype=torch.float32).view(1, -1),
+            )
+        else:
+            self.class_weights = None
 
     def initialize_biases(self, prior_prob):
         for conv in self.cls_preds:
@@ -399,13 +408,21 @@ class YOLOXHead(nn.Module):
             l1_targets = torch.cat(l1_targets, 0)
 
         num_fg = max(num_fg, 1)
+
+        # Size-based focal weight: smaller objects get higher loss weight.
+        # Weight = (median_area / box_area) ^ 0.5, clamped to [1, 4].
+        # reg_targets format: [cx, cy, w, h]
+        box_areas = reg_targets[:, 2] * reg_targets[:, 3]  # w * h
+        median_area = box_areas.median().clamp(min=1.0)
+        size_weights = (median_area / box_areas.clamp(min=1.0)).sqrt().clamp(1.0, 4.0)
+
         loss_iou = (
-            self.iou_loss(bbox_preds.view(-1, 4)[fg_masks], reg_targets)
+            self.iou_loss(bbox_preds.view(-1, 4)[fg_masks], reg_targets) * size_weights
         ).sum() / num_fg
         loss_obj = (
             self.bcewithlog_loss(obj_preds.view(-1, 1), obj_targets)
         ).sum() / num_fg
-        loss_cls = (
+        cls_raw = (
             self.bcewithlog_loss(
                 cls_preds.view(-1, self.num_classes)[fg_masks], cls_targets
             )
@@ -413,10 +430,13 @@ class YOLOXHead(nn.Module):
                 cls_preds.view(-1, self.num_classes)[fg_masks], cls_targets,
                 gamma=2.0, alpha=0.25,
             )
-        ).sum() / num_fg
+        )  # shape: [num_fg, num_classes]
+        if self.class_weights is not None:
+            cls_raw = cls_raw * self.class_weights.to(cls_raw.device)
+        loss_cls = (cls_raw * size_weights.unsqueeze(-1)).sum() / num_fg
         if self.use_l1:
             loss_l1 = (
-                self.l1_loss(origin_preds.view(-1, 4)[fg_masks], l1_targets)
+                self.l1_loss(origin_preds.view(-1, 4)[fg_masks], l1_targets) * size_weights.unsqueeze(-1)
             ).sum() / num_fg
         else:
             loss_l1 = 0.0
