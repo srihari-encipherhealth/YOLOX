@@ -159,6 +159,61 @@ python tools/train.py -n yolox-s -d 8 -b 64 --fp16 -o [--cache] --logger wandb w
 
 An example wandb dashboard is available [here](https://wandb.ai/manan-goel/yolox-nano/runs/3pzfeom0)
 
+**Logging to MLFlow**
+
+To track experiments, metrics, and models using [MLFlow](https://mlflow.org/), use the command line argument `--logger mlflow`. MLFlow provides experiment tracking, model registry, and reproducibility features.
+
+**Quick Start:**
+
+1. Install MLFlow dependencies:
+```bash
+pip install mlflow python-dotenv
+```
+
+2. View configuration:
+```bash
+python mlflow_setup.py --show-config
+```
+
+3. Start MLFlow server:
+```bash
+python mlflow_setup.py --server
+```
+
+Or manually:
+```bash
+mlflow server --host 0.0.0.0 --port 5000 \
+  --backend-store-uri sqlite:////home/ubuntu/YOLOX/mlflow.db \
+  --default-artifact-root /home/ubuntu/YOLOX/mlruns \
+  --allowed-hosts '*' --cors-allowed-origins '*'
+```
+
+Server will be available at `http://localhost:5000`
+
+4. Train with MLFlow tracking:
+```bash
+python tools/train.py -l mlflow -f exps/ppe/yolox_s_ppe.py -d 1 -b 8 --fp16
+```
+
+5. View results in browser:
+Open `http://localhost:5000` to see:
+- Real-time training metrics (loss, mAP, precision, recall)
+- Training parameters and configuration
+- Model checkpoints and artifacts
+- GPU/CPU system metrics
+- Experiment comparisons
+
+**Configuration:**
+
+Edit `.env.mlflow` to customize:
+- `MLFLOW_TRACKING_URI` - MLFlow server address (default: `http://0.0.0.0:5000`)
+- `MLFLOW_ALLOWED_HOSTS` - Allowed hosts (default: `*` for all)
+- `MLFLOW_CORS_ALLOWED_ORIGINS` - CORS origins (default: `*` for all)
+- `MLFLOW_EXPERIMENT_NAME` - Experiment grouping name
+- `YOLOX_MLFLOW_LOG_MODEL_PER_n_EPOCHS` - Save model every N epochs
+
+For detailed setup and troubleshooting, see [MLFLOW_GUIDE.md](./MLFLOW_GUIDE.md)
+
 **Others**
 
 See more information with the following command:
