@@ -41,6 +41,15 @@ class YOLOXHead(nn.Module):
         in_channels=[128, 256, 512, 1024],
         act="silu",
         depthwise=False,
+        use_tal=False,
+        tal_topk=13,
+        tal_alpha=1.0,
+        tal_beta=6.0,
+        # focal loss settings
+        use_focal_cls=True,    # apply focal loss on cls
+        use_focal_obj=False,   # apply focal loss on obj
+        focal_gamma=2.0,
+        focal_alpha=0.25,
     ):
         """
         Args:
@@ -144,6 +153,18 @@ class YOLOXHead(nn.Module):
         self.iou_loss = IOUloss(reduction="none")
         self.strides = strides
         self.grids = [torch.zeros(1)] * len(in_channels)
+
+        # TAL (Task-Aligned Learning) assigner settings
+        self.use_tal = use_tal
+        self.tal_topk = tal_topk    # top-k candidates per GT
+        self.tal_alpha = tal_alpha  # exponent for cls score
+        self.tal_beta = tal_beta    # exponent for iou score
+
+        # focal loss settings
+        self.use_focal_cls = use_focal_cls
+        self.use_focal_obj = use_focal_obj
+        self.focal_gamma   = focal_gamma
+        self.focal_alpha   = focal_alpha
 
     def initialize_biases(self, prior_prob):
         for conv in self.cls_preds:
@@ -402,18 +423,23 @@ class YOLOXHead(nn.Module):
         loss_iou = (
             self.iou_loss(bbox_preds.view(-1, 4)[fg_masks], reg_targets)
         ).sum() / num_fg
-        loss_obj = (
-            self.bcewithlog_loss(obj_preds.view(-1, 1), obj_targets)
-        ).sum() / num_fg
-        loss_cls = (
-            self.bcewithlog_loss(
-                cls_preds.view(-1, self.num_classes)[fg_masks], cls_targets
+        obj_loss = self.bcewithlog_loss(obj_preds.view(-1, 1), obj_targets)
+        if self.use_focal_obj:
+            obj_loss = obj_loss + sigmoid_focal_loss(
+                obj_preds.view(-1, 1), obj_targets,
+                gamma=self.focal_gamma, alpha=self.focal_alpha,
             )
-            + sigmoid_focal_loss(
+        loss_obj = obj_loss.sum() / num_fg
+
+        cls_loss = self.bcewithlog_loss(
+            cls_preds.view(-1, self.num_classes)[fg_masks], cls_targets
+        )
+        if self.use_focal_cls:
+            cls_loss = cls_loss + sigmoid_focal_loss(
                 cls_preds.view(-1, self.num_classes)[fg_masks], cls_targets,
-                gamma=2.0, alpha=0.25,
+                gamma=self.focal_gamma, alpha=self.focal_alpha,
             )
-        ).sum() / num_fg
+        loss_cls = cls_loss.sum() / num_fg
         if self.use_l1:
             loss_l1 = (
                 self.l1_loss(origin_preds.view(-1, 4)[fg_masks], l1_targets)
@@ -493,15 +519,14 @@ class YOLOXHead(nn.Module):
             cls_preds_, obj_preds_ = cls_preds_.cpu(), obj_preds_.cpu()
 
         with torch.cuda.amp.autocast(enabled=False):
-            cls_preds_ = (
-                cls_preds_.float().sigmoid_() * obj_preds_.float().sigmoid_()
-            ).sqrt()
+            cls_scores_ = (
+                cls_preds_.float().sigmoid() * obj_preds_.float().sigmoid()
+            ).sqrt()  # [n_anchors_fg, n_cls]
             pair_wise_cls_loss = F.binary_cross_entropy(
-                cls_preds_.unsqueeze(0).repeat(num_gt, 1, 1),
+                cls_scores_.unsqueeze(0).repeat(num_gt, 1, 1),
                 gt_cls_per_image.unsqueeze(1).repeat(1, num_in_boxes_anchor, 1),
                 reduction="none"
             ).sum(-1)
-        del cls_preds_
 
         cost = (
             pair_wise_cls_loss
@@ -509,13 +534,22 @@ class YOLOXHead(nn.Module):
             + float(1e6) * (~geometry_relation)
         )
 
-        (
-            num_fg,
-            gt_matched_classes,
-            pred_ious_this_matching,
-            matched_gt_inds,
-        ) = self.simota_matching(cost, pair_wise_ious, gt_classes, num_gt, fg_mask)
-        del pair_wise_cls_loss, cost, pair_wise_ious, pair_wise_ious_loss
+        if self.use_tal:
+            (
+                num_fg,
+                gt_matched_classes,
+                pred_ious_this_matching,
+                matched_gt_inds,
+            ) = self.tal_matching(pair_wise_ious, cls_scores_, gt_classes, num_gt, fg_mask)
+            del pair_wise_cls_loss, cost, pair_wise_ious, pair_wise_ious_loss, cls_scores_
+        else:
+            (
+                num_fg,
+                gt_matched_classes,
+                pred_ious_this_matching,
+                matched_gt_inds,
+            ) = self.simota_matching(cost, pair_wise_ious, gt_classes, num_gt, fg_mask)
+            del pair_wise_cls_loss, cost, pair_wise_ious, pair_wise_ious_loss, cls_scores_
 
         if mode == "cpu":
             gt_matched_classes = gt_matched_classes.cuda()
@@ -594,6 +628,55 @@ class YOLOXHead(nn.Module):
         pred_ious_this_matching = (matching_matrix * pair_wise_ious).sum(0)[
             fg_mask_inboxes
         ]
+        return num_fg, gt_matched_classes, pred_ious_this_matching, matched_gt_inds
+
+    def tal_matching(self, pair_wise_ious, cls_scores_, gt_classes, num_gt, fg_mask):
+        """
+        Task-Aligned Learning (TAL) assigner.
+        Selects top-k anchors per GT based on the alignment metric:
+            t = cls_score^alpha * iou^beta
+        where cls_score is the max class score for the GT class.
+
+        Args:
+            pair_wise_ious: [num_gt, num_fg_anchors]
+            cls_scores_:    [num_fg_anchors, num_classes]  (sigmoid scores)
+            gt_classes:     [num_gt]
+            num_gt:         int
+            fg_mask:        [total_anchors] bool mask of geometry-filtered anchors
+        """
+        # cls score for each GT's class: [num_gt, num_fg_anchors]
+        gt_cls_idx = gt_classes.long()  # [num_gt]
+        # gather the predicted score of the GT class for every anchor
+        align_cls = cls_scores_[:, gt_cls_idx].T  # [num_gt, num_fg_anchors]
+
+        # task-aligned metric: t = cls^alpha * iou^beta
+        align_metric = (align_cls ** self.tal_alpha) * (pair_wise_ious ** self.tal_beta)
+
+        # select top-k anchors per GT
+        topk = min(self.tal_topk, align_metric.size(1))
+        _, topk_idx = torch.topk(align_metric, topk, dim=1, largest=True)
+
+        matching_matrix = torch.zeros_like(align_metric, dtype=torch.uint8)
+        for gt_idx in range(num_gt):
+            matching_matrix[gt_idx][topk_idx[gt_idx]] = 1
+
+        # resolve conflicts: anchor matched to multiple GTs → keep highest metric
+        anchor_matching_gt = matching_matrix.sum(0)
+        if anchor_matching_gt.max() > 1:
+            multiple_match_mask = anchor_matching_gt > 1
+            _, metric_argmax = torch.max(align_metric[:, multiple_match_mask], dim=0)
+            matching_matrix[:, multiple_match_mask] *= 0
+            matching_matrix[metric_argmax, multiple_match_mask] = 1
+
+        fg_mask_inboxes = matching_matrix.sum(0) > 0
+        num_fg = fg_mask_inboxes.sum().item()
+
+        fg_mask[fg_mask.clone()] = fg_mask_inboxes
+
+        matched_gt_inds = matching_matrix[:, fg_mask_inboxes].argmax(0)
+        gt_matched_classes = gt_classes[matched_gt_inds]
+
+        pred_ious_this_matching = (matching_matrix * pair_wise_ious).sum(0)[fg_mask_inboxes]
         return num_fg, gt_matched_classes, pred_ious_this_matching, matched_gt_inds
 
     def visualize_assign_result(self, xin, labels=None, imgs=None, save_prefix="assign_vis_"):

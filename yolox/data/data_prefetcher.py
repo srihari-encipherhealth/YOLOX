@@ -15,9 +15,12 @@ class DataPrefetcher:
 
     def __init__(self, loader):
         self.loader = iter(loader)
-        self.stream = torch.cuda.Stream()
-        self.input_cuda = self._input_cuda_for_image
-        self.record_stream = DataPrefetcher._record_stream_for_image
+        self._use_cuda = torch.cuda.is_available()
+
+        if self._use_cuda:
+            self.stream = torch.cuda.Stream()
+            self.input_cuda = self._input_cuda_for_image
+            self.record_stream = DataPrefetcher._record_stream_for_image
         self.preload()
 
     def preload(self):
@@ -28,18 +31,24 @@ class DataPrefetcher:
             self.next_target = None
             return
 
-        with torch.cuda.stream(self.stream):
-            self.input_cuda()
-            self.next_target = self.next_target.cuda(non_blocking=True)
+        if self._use_cuda:
+            with torch.cuda.stream(self.stream):
+                self.input_cuda()
+                self.next_target = self.next_target.cuda(non_blocking=True)
 
     def next(self):
-        torch.cuda.current_stream().wait_stream(self.stream)
+        if self._use_cuda:
+            torch.cuda.current_stream().wait_stream(self.stream)
+
         input = self.next_input
         target = self.next_target
-        if input is not None:
-            self.record_stream(input)
-        if target is not None:
-            target.record_stream(torch.cuda.current_stream())
+
+        if self._use_cuda:
+            if input is not None:
+                self.record_stream(input)
+            if target is not None:
+                target.record_stream(torch.cuda.current_stream())
+
         self.preload()
         return input, target
 

@@ -91,8 +91,19 @@ class COCODataset(CacheDataset):
 
     def load_anno_from_ids(self, id_):
         im_ann = self.coco.loadImgs(id_)[0]
-        width = im_ann["width"]
-        height = im_ann["height"]
+        width  = im_ann.get("width")
+        height = im_ann.get("height")
+        # fallback: read from disk if missing
+        if width is None or height is None:
+            img_path = os.path.join(self.data_dir, self.name, im_ann["file_name"])
+            _img = cv2.imread(img_path)
+            if _img is not None:
+                height, width = _img.shape[:2]
+                im_ann["height"] = height
+                im_ann["width"]  = width
+            else:
+                height = height or self.img_size[0]
+                width  = width  or self.img_size[1]
         anno_ids = self.coco.getAnnIds(imgIds=[int(id_)], iscrowd=False)
         annotations = self.coco.loadAnns(anno_ids)
         objs = []

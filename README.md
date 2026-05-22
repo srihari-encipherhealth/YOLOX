@@ -206,6 +206,168 @@ python -m yolox.tools.eval -n  yolox-s -c yolox_s.pth -b 1 -d 1 --conf 0.001 --f
 
 </details>
 
+## Simple Training API
+
+A high-level Python API is available for quick training without writing experiment config files — similar to the Ultralytics interface.
+
+### Installation
+
+```shell
+git clone https://github.com/your-fork/YOLOX.git
+cd YOLOX
+pip install -v -e .
+pip install pyyaml  # required for YAML dataset configs
+```
+
+### Dataset YAML format
+
+```yaml
+# dataset.yaml
+path: /datasets/mydataset   # root directory
+train_ann: instances_train.json
+val_ann:   instances_val.json
+nc: 10                      # number of classes
+names: [cat, dog, ...]      # optional
+```
+
+### Quickstart
+
+```python
+from yolox import YOLOX
+
+model = YOLOX("yolox-s")
+results = model.train(
+    data="dataset.yaml",
+    epochs=100,
+    imgsz=640,
+    batch=16,
+    device=0,
+)
+print(results["best_ap"])
+```
+
+### Available model variants
+
+| Name | Depth | Width | Notes |
+|------|-------|-------|-------|
+| `yolox-nano` | 0.33 | 0.25 | Depthwise convs, 416px |
+| `yolox-tiny` | 0.33 | 0.375 | Depthwise convs, 416px |
+| `yolox-s` | 0.33 | 0.50 | Standard |
+| `yolox-m` | 0.67 | 0.75 | Standard |
+| `yolox-l` | 1.00 | 1.00 | Standard |
+| `yolox-x` | 1.33 | 1.25 | Standard |
+| `yolox-p2-tiny` | 0.33 | 0.375 | P2 head, tiny objects |
+| `yolox-p2-s` | 0.33 | 0.50 | P2 head, tiny objects |
+
+### Full parameter reference
+
+```python
+from yolox import YOLOX
+
+model = YOLOX(
+    model="yolox-s",       # model variant (see table above)
+    ckpt="pretrained.pth", # optional: pretrained weights path
+)
+
+results = model.train(
+    # ── Data ──────────────────────────────────────────────────────
+    data="dataset.yaml",   # path to dataset YAML
+    num_classes=10,        # override nc from YAML (or set here)
+    imgsz=640,             # training image size (square)
+
+    # ── Training ──────────────────────────────────────────────────
+    epochs=300,            # total training epochs
+    batch=16,              # batch size
+    device=0,              # GPU index (int) or 'cpu'
+    workers=4,             # dataloader worker processes
+    fp16=True,             # mixed-precision training
+    resume=False,          # resume from last checkpoint
+    ckpt=None,             # load weights from specific checkpoint
+    cache=None,            # cache images: 'ram', 'disk', or None
+
+    # ── Optimizer / Scheduler ─────────────────────────────────────
+    lr=0.01,               # base learning rate
+    weight_decay=5e-4,     # L2 regularization
+    momentum=0.9,          # SGD momentum
+    warmup_epochs=5,       # linear LR warmup epochs
+    no_aug_epochs=15,      # final N epochs: disable mosaic/mixup
+
+    # ── Augmentation ──────────────────────────────────────────────
+    mosaic_prob=1.0,       # mosaic augmentation probability
+    mixup_prob=1.0,        # mixup augmentation probability
+    flip_prob=0.5,         # horizontal flip probability
+    degrees=10.0,          # rotation range (degrees)
+    translate=0.1,         # translation range (fraction)
+    shear=2.0,             # shear angle range (degrees)
+    hsv_prob=1.0,          # HSV color-jitter probability
+    multiscale_range=5,    # ±N×32 px multiscale training range
+
+    # ── Inference Thresholds ──────────────────────────────────────
+    conf_thr=0.01,         # confidence threshold for evaluation
+    nms_thr=0.65,          # NMS IoU threshold for evaluation
+
+    # ── TAL Assigner (tiny object option) ─────────────────────────
+    use_tal=False,         # use TAL instead of SimOTA
+    tal_topk=13,           # top-k anchors per GT in TAL
+    tal_alpha=1.0,         # classification exponent in TAL metric
+    tal_beta=6.0,          # IoU exponent (higher = more localization focus)
+
+    # ── Model ─────────────────────────────────────────────────────
+    act="silu",            # activation: 'silu', 'relu', 'lrelu'
+    ema=True,              # exponential moving average of weights
+
+    # ── Logging / Output ──────────────────────────────────────────
+    output_dir="YOLOX_outputs",    # root directory for outputs
+    exp_name=None,                 # experiment name (auto if None)
+    logger="tensorboard",          # 'tensorboard', 'wandb', 'mlflow'
+    eval_interval=10,              # evaluate every N epochs
+    print_interval=10,             # print log every N iterations
+    save_history_ckpt=True,        # keep all epoch checkpoints
+)
+```
+
+### Tiny object detection example (P2 head + TAL)
+
+```python
+from yolox import YOLOX
+
+model = YOLOX("yolox-p2-s", ckpt="pretrained/yolox_s.pth")
+results = model.train(
+    data="drone.yaml",
+    num_classes=5,
+    imgsz=640,
+    epochs=200,
+    batch=16,
+    device=0,
+    fp16=True,
+    # TAL assigner — better assignment for tiny objects
+    use_tal=True,
+    tal_topk=13,
+    tal_beta=6.0,
+    # lighter augmentation for small objects
+    mosaic_prob=1.0,
+    mixup_prob=0.3,
+    no_aug_epochs=20,
+    logger="wandb",
+    output_dir="runs/drone",
+)
+```
+
+### Return value
+
+`model.train()` returns a dict:
+
+```python
+{
+    "best_ap": 0.432,              # best mAP@0.5:0.95 achieved
+    "output_dir": "YOLOX_outputs/yolox-s_drone",  # checkpoint directory
+}
+```
+
+Checkpoints are saved as `best_ckpt.pth` and `last_ckpt.pth` inside `output_dir`.
+
+---
+
 ## Deployment
 
 
